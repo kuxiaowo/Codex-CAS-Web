@@ -78,7 +78,7 @@ MEDIA_GATEWAY_URL=https://codex-media.nethub.wiki
 
 ## 数据迁移与导入导出
 
-数据库结构版本为 v8。v7 数据库启动时新增 `galleries.image_order` 列，已有图集默认保留自然排序；生产升级前须先备份数据库。旧 v1 数据库首次启动时会删除旧笔记及其留言，保留栏目、公告、站点设置和访问限制，再建立图集表。接入统一账号时会清除旧密码凭据并停用未绑定中央身份的开发账号；这些历史行仅用于保留业务外键，不会出现在本站成员列表中。
+数据库结构版本为 v9。首次部署指定空 SQLite 路径。旧库另存，不自动迁移。
 
 JSON 导入导出格式为 v2，包含资源相对路径和可选的 imageOrder 页序，不包含图片文件。旧 `resources/` 可先用 `python scripts/migrate_media_to_r2.py` 做本地 dry-run；只有显式添加 `--execute` 才会调用网关。迁移默认不覆盖、不删除对象，并使用断点清单、SHA-256、multipart 与最终流式回读校验。v1 笔记数据包不会被兼容导入。
 
@@ -86,7 +86,7 @@ JSON 导入导出格式为 v2，包含资源相对路径和可选的 imageOrder 
 
 ## 账号与内容治理
 
-图集站永久移除评论、点赞、举报、评论通知、消息中心及评论审核接口。SQLite 升级至 v7；旧数据库先备份，再执行 `python -m scripts.remove_comments --db <数据库> --backup <新备份路径>`。已启用 D1 镜像时还须指定经过核验的 `--mirror-module <d1_mirror.py>`，先停止应用与镜像交付，迁移后保持交付关闭，应用 `sql/d1/007_remove_comments.sql` 并按镜像流程重建、核验基线后恢复。迁移备份仅限管理员访问，30 天后按运维流程删除。
+账号由学校在 Accounts 逐个创建。本站按 sub 保留角色，登录与受保护请求同步 username 与审核后的 nickname。本站不提供个人主页、评论或本地改名。访问审计在 Accounts。
 
 受保护操作每次请求查询 NetHub Accounts 的中央账号状态；账号中心不可用时返回 503，中央封禁会撤销本站会话。公开图集和媒体可继续匿名访问。
 

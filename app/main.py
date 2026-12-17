@@ -10,7 +10,6 @@ import unicodedata
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import sqlite3
-import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -125,9 +124,12 @@ async def no_store_dynamic_pages(request: Request, call_next):
     sub = getattr(request.state, "analytics_user_sub", None)
     if not sub and request.cookies.get("cas_session"):
         try:
-            sub = current_user(request).get("auth_sub")
+            sub = current_user(request).get("sub")
         except HTTPException:
             sub = None
+    endpoint = request.scope.get("endpoint")
+    if endpoint and request.method in {"POST","PATCH","PUT","DELETE"}:
+        response.headers["X-Nethub-Operation"] = endpoint.__name__
     if sub:
         response.headers["X-Nethub-User-Sub"] = str(sub)
     path = request.url.path
@@ -257,11 +259,11 @@ def _user_dict(row: sqlite3.Row | dict) -> dict:
     return {
         "id": data["id"],
         "username": data["username"],
-        "displayName": data["display_name"],
+        "displayName": data["nickname"],
         "avatarUrl": (
-            f"{settings.oidc_issuer}/avatars/{data['auth_sub']}" if data.get("auth_sub") else ""
+            f"{settings.oidc_issuer}/avatars/{data['sub']}" if data.get("sub") else ""
         ),
-        "authSub": data.get("auth_sub"),
+        "authSub": data.get("sub"),
         "role": data["role"],
         "isActive": bool(data["is_active"]),
         "createdAt": data["created_at"],
@@ -620,7 +622,7 @@ def admin_dashboard(_: Annotated[dict, Depends(admin_user)]):
                 "SELECT COUNT(*) FROM galleries WHERE status = 'published'"
             ).fetchone()[0],
             "users": connection.execute(
-                "SELECT COUNT(*) FROM users WHERE auth_sub IS NOT NULL"
+                "SELECT COUNT(*) FROM users WHERE sub IS NOT NULL"
             ).fetchone()[0],
             "views": connection.execute("SELECT COALESCE(SUM(views), 0) FROM galleries").fetchone()[0],
         }
@@ -641,8 +643,8 @@ def admin_users(_: Annotated[dict, Depends(admin_user)]):
     connection = connect()
     try:
         rows = connection.execute(
-            """SELECT id, username, display_name, auth_sub, role, is_active, created_at
-               FROM users WHERE auth_sub IS NOT NULL ORDER BY id DESC"""
+            """SELECT id, username, nickname, sub, role, is_active, created_at
+               FROM users WHERE sub IS NOT NULL ORDER BY id DESC"""
         ).fetchall()
         return {"data": [_user_dict(row) for row in rows]}
     finally:
@@ -661,10 +663,10 @@ def admin_update_user(
         if isinstance(connection, D1GatewayAdapter):
             statements = [{
                 "sql": (
-                    "UPDATE users SET display_name = ?, role = ?, is_active = ? "
-                    "WHERE id = ? AND auth_sub IS NOT NULL RETURNING id"
+                    "UPDATE users SET role = ?, is_active = ? "
+                    "WHERE id = ? AND sub IS NOT NULL RETURNING id"
                 ),
-                "params": [payload.display_name.strip(), payload.role, int(payload.is_active), user_id],
+                "params": [payload.role, int(payload.is_active), user_id],
             }]
             if not payload.is_active:
                 statements.append({
@@ -676,12 +678,12 @@ def admin_update_user(
                 raise HTTPException(status_code=404, detail="用户不存在")
             return {"data": {"id": user_id}}
         if not connection.execute(
-            "SELECT id FROM users WHERE id = ? AND auth_sub IS NOT NULL", (user_id,)
+            "SELECT id FROM users WHERE id = ? AND sub IS NOT NULL", (user_id,)
         ).fetchone():
             raise HTTPException(status_code=404, detail="用户不存在")
         connection.execute(
-            "UPDATE users SET display_name = ?, role = ?, is_active = ? WHERE id = ?",
-            (payload.display_name.strip(), payload.role, int(payload.is_active), user_id),
+            "UPDATE users SET role = ?, is_active = ? WHERE id = ?",
+            (payload.role, int(payload.is_active), user_id),
         )
         if not payload.is_active:
             connection.execute("DELETE FROM local_sessions WHERE user_id = ?", (user_id,))
@@ -697,7 +699,7 @@ def admin_delete_user(
         raise HTTPException(status_code=409, detail="不能删除当前登录账号")
     with transaction() as connection:
         cursor = connection.execute(
-            "DELETE FROM users WHERE id = ? AND auth_sub IS NOT NULL", (user_id,)
+            "DELETE FROM users WHERE id = ? AND sub IS NOT NULL", (user_id,)
         )
         if not cursor.rowcount:
             raise HTTPException(status_code=404, detail="用户不存在")

@@ -61,12 +61,12 @@ class AppTest(unittest.TestCase):
         cls.client.__enter__()
         with cls.database.transaction() as connection:
             cursor = connection.execute(
-                """INSERT INTO users (username, display_name, password_hash, auth_sub, role, is_active, created_at)
-                   VALUES ('admin', '管理员', '', 'test-admin-sub', 'admin', 1, 'now')"""
+                """INSERT INTO users (username, nickname, sub, role, is_active, created_at)
+                   VALUES ('admin', '管理员', 'test-admin-sub', 'admin', 1, 'now')"""
             )
             cls.admin_id = cursor.lastrowid
         from app.auth import create_local_session, SESSION_COOKIE
-        cls.client.cookies.set(SESSION_COOKIE, create_local_session({"id": cls.admin_id, "auth_sub": "test-admin-sub"}, "admin-sid"))
+        cls.client.cookies.set(SESSION_COOKIE, create_local_session({"id": cls.admin_id, "sub": "test-admin-sub"}, "admin-sid"))
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -331,15 +331,8 @@ class AppTest(unittest.TestCase):
         )
         self.assertNotIn("window.location.replace('/login?next=/admin')", admin_js)
 
-    def test_admin_member_list_excludes_unbound_development_accounts(self) -> None:
-        with self.database.transaction() as connection:
-            connection.execute(
-                """INSERT INTO users
-                   (username, display_name, password_hash, auth_sub, role, is_active, created_at)
-                   VALUES ('legacy-dev', 'Legacy Dev', '', NULL, 'user', 0, 'now')"""
-            )
+    def test_admin_member_list_matches_dashboard(self) -> None:
         users = self.client.get("/api/admin/users").json()["data"]
-        self.assertNotIn("legacy-dev", {item["username"] for item in users})
         dashboard = self.client.get("/api/admin/dashboard").json()["data"]
         self.assertEqual(dashboard["counts"]["users"], len(users))
 

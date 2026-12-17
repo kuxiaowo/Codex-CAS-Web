@@ -46,7 +46,7 @@ class AnnouncementInput(ApiModel):
 
 
 class UserUpdateInput(ApiModel):
-    display_name: str = Field(min_length=1, max_length=50)
+    model_config = {"extra": "forbid"}
     role: str = Field(pattern=r"^(admin|user)$")
     is_active: bool = True
 

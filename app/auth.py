@@ -16,7 +16,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from app.config import settings
-from app.database import D1GatewayAdapter, D1IntegrityError, row_dict, transaction, utc_now
+from app.database import D1GatewayAdapter, row_dict, transaction, utc_now
 
 SESSION_COOKIE = "cas_session"
 OIDC_FLOW_COOKIE = "cas_oidc_flow"
@@ -259,57 +259,30 @@ def complete_oidc_login(
 
 def provision_user(identity: dict) -> dict:
     sub = identity["sub"]
-    username = str(identity.get("preferred_username") or sub).strip()[:50] or sub
-    display_name = str(identity.get("name") or username).strip()[:50] or username
+    username = str(identity["preferred_username"]).strip()
+    nickname = str(identity.get("name") or username).strip()
+    role = "admin" if sub in settings.cas_admin_subs else "user"
     with transaction(immediate=True) as connection:
-        user = row_dict(connection.execute("SELECT * FROM users WHERE auth_sub = ?", (sub,)).fetchone())
-        if user:
-            if not user["is_active"]:
-                raise HTTPException(status_code=403, detail="本站成员资格已停用")
-            return user
-        candidate, suffix = username, 2
-        if isinstance(connection, D1GatewayAdapter):
-            role = "admin" if sub in settings.cas_admin_subs else "user"
-            while True:
-                try:
-                    created = row_dict(connection.execute(
-                        """INSERT INTO users
-                             (username, display_name, password_hash, auth_sub, role, is_active, created_at)
-                           VALUES (?, ?, '', ?, ?, 1, ?) RETURNING *""",
-                        (candidate, display_name, sub, role, utc_now()),
-                    ).fetchone())
-                    if created:
-                        return created
-                except D1IntegrityError:
-                    user = row_dict(connection.execute(
-                        "SELECT * FROM users WHERE auth_sub = ?", (sub,)
-                    ).fetchone())
-                    if user:
-                        if not user["is_active"]:
-                            raise HTTPException(status_code=403, detail="本站成员资格已停用")
-                        return user
-                    candidate = f"{username[:44]}-{suffix}"
-                    suffix += 1
-        while connection.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (candidate,)).fetchone():
-            candidate = f"{username[:44]}-{suffix}"
-            suffix += 1
-        role = "admin" if sub in settings.cas_admin_subs else "user"
-        cursor = connection.execute(
-            """INSERT INTO users (username, display_name, password_hash, auth_sub, role, is_active, created_at)
-               VALUES (?, ?, '', ?, ?, 1, ?)""",
-            (candidate, display_name, sub, role, utc_now()),
+        connection.execute(
+            """INSERT INTO users (username, nickname, sub, role, is_active, created_at)
+               VALUES (?, ?, ?, ?, 1, ?)
+               ON CONFLICT(sub) DO UPDATE SET username=excluded.username, nickname=excluded.nickname""",
+            (username,nickname,sub,role,utc_now()),
         )
-        return row_dict(connection.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone())
+        user = row_dict(connection.execute("SELECT * FROM users WHERE sub=?", (sub,)).fetchone())
+        if not user["is_active"]:
+            raise HTTPException(status_code=403, detail="本站成员资格已停用")
+        return user
 
 
 def create_local_session(user: dict, oidc_sid: str) -> str:
     raw_token, now = secrets.token_urlsafe(48), utc_now()
     with transaction() as connection:
         cleanup_sql = "DELETE FROM local_sessions WHERE expires_at <= ?"
-        insert_sql = """INSERT INTO local_sessions (token_hash, user_id, auth_sub, oidc_sid, created_at, last_seen_at, expires_at)
+        insert_sql = """INSERT INTO local_sessions (token_hash, user_id, sub, oidc_sid, created_at, last_seen_at, expires_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)"""
         cleanup_params = (now,)
-        insert_params = (_token_hash(raw_token), user["id"], user["auth_sub"], oidc_sid, now, now, _future(settings.local_session_expire_seconds))
+        insert_params = (_token_hash(raw_token), user["id"], user["sub"], oidc_sid, now, now, _future(settings.local_session_expire_seconds))
         if hasattr(connection, "batch"):
             connection.batch([
                 {"sql": cleanup_sql, "params": list(cleanup_params)},
@@ -346,7 +319,7 @@ def current_user(request: Request) -> dict:
         raise HTTPException(status_code=401, detail="需要登录")
     with transaction() as connection:
         user = row_dict(connection.execute(
-            """SELECT u.id, u.username, u.display_name, u.auth_sub, u.role, u.is_active, u.created_at,
+            """SELECT u.id, u.username, u.nickname, u.sub, u.role, u.is_active, u.created_at,
                       s.id AS session_id, s.expires_at
                FROM local_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?""",
             (_token_hash(raw_token),),
@@ -366,16 +339,20 @@ def current_user(request: Request) -> dict:
     if status is None:
         try:
             status = read_account_status(settings.oidc_issuer, settings.oidc_client_id,
-                                         settings.oidc_client_secret, user["auth_sub"])
+                                         settings.oidc_client_secret, user["sub"])
         except AccountStatusUnavailable:
             raise HTTPException(503, "账号中心暂时不可用，请稍后重试") from None
         request.state.central_account_status = status
     if not status["active"]:
         revoke_current_session(request)
         raise HTTPException(403, "账号已被全站封禁或停用；申诉请查看账号中心 /policy")
+    if status.get("username") and (user["username"],user["nickname"]) != (status["username"],status["nickname"]):
+        with transaction(immediate=True) as connection:
+            connection.execute("UPDATE users SET username=?,nickname=? WHERE sub=?", (status["username"],status["nickname"],user["sub"]))
+        user.update(username=status["username"],nickname=status["nickname"])
     request.state.session_id = user.pop("session_id", None)
     user.pop("expires_at", None)
-    request.state.analytics_user_sub = user.get("auth_sub")
+    request.state.analytics_user_sub = user.get("sub")
     return user
 
 
@@ -433,7 +410,7 @@ def revoke_backchannel_sessions(logout_token: str) -> int:
         or "nonce" in data
     ):
         raise HTTPException(status_code=400, detail="无效的退出通知声明")
-    query, params = "DELETE FROM local_sessions WHERE auth_sub = ?", (data["sub"],)
+    query, params = "DELETE FROM local_sessions WHERE sub = ?", (data["sub"],)
     if data.get("sid"):
         query += " AND oidc_sid = ?"
         params = (data["sub"], str(data["sid"]))
