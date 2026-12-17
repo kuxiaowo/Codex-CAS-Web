@@ -365,14 +365,13 @@
       eyebrow: 'ACCOUNT',
       body(container) {
         container.append(
-          field('显示名称', input('displayName', user?.displayName, { required: true, maxLength: 50 })),
           field('角色', select('role', [{ value: 'user', label: '普通用户' }, { value: 'admin', label: '管理员' }], user?.role || 'user')),
         );
         container.append(checkbox('isActive', '允许该账号使用本站', user.isActive));
       },
       async onSave(container) {
         const values = formData(container);
-        const payload = { display_name: values.displayName, role: values.role,
+        const payload = { role: values.role,
           is_active: container.querySelector('[name="isActive"]').checked };
         await api(`/api/admin/users/${user.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
         await Promise.all([loadUsers(), loadDashboard()]);

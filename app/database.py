@@ -23,10 +23,9 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  display_name TEXT NOT NULL,
-  password_hash TEXT NOT NULL DEFAULT '',
-  auth_sub TEXT UNIQUE,
+  username TEXT NOT NULL,
+  nickname TEXT NOT NULL,
+  sub TEXT NOT NULL UNIQUE,
   role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
   is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   created_at TEXT NOT NULL
@@ -84,7 +83,7 @@ CREATE TABLE IF NOT EXISTS local_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   token_hash TEXT NOT NULL UNIQUE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  auth_sub TEXT NOT NULL,
+  sub TEXT NOT NULL,
   oidc_sid TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
@@ -112,83 +111,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_galleries_resource_dir_nocase
   ON galleries(resource_dir COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_auth_attempts_lookup ON auth_attempts(action, subject, created_at);
 CREATE INDEX IF NOT EXISTS idx_local_sessions_user ON local_sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_local_sessions_subject ON local_sessions(auth_sub, oidc_sid);
+CREATE INDEX IF NOT EXISTS idx_local_sessions_subject ON local_sessions(sub, oidc_sid);
 CREATE INDEX IF NOT EXISTS idx_oidc_login_states_expires ON oidc_login_states(expires_at);
 CREATE INDEX IF NOT EXISTS idx_oidc_logout_events_expires ON oidc_logout_events(expires_at);
-PRAGMA user_version = 8;
-"""
-
-MIGRATE_V1_TO_V2 = """
-DROP TABLE IF EXISTS comments;
-DROP TABLE IF EXISTS notes;
-
-CREATE TABLE galleries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
-  title TEXT NOT NULL,
-  resource_dir TEXT NOT NULL UNIQUE,
-  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'archived')),
-  is_featured INTEGER NOT NULL DEFAULT 0 CHECK (is_featured IN (0, 1)),
-  views INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE comments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  gallery_id INTEGER NOT NULL REFERENCES galleries(id) ON DELETE CASCADE,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
-  content TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX idx_galleries_category_status ON galleries(category_id, status);
-CREATE UNIQUE INDEX idx_galleries_resource_dir_nocase
-  ON galleries(resource_dir COLLATE NOCASE);
-CREATE INDEX idx_comments_gallery_status ON comments(gallery_id, status);
-PRAGMA user_version = 2;
-"""
-
-MIGRATE_V2_TO_V3 = """
-ALTER TABLE users ADD COLUMN auth_sub TEXT;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_auth_sub ON users(auth_sub) WHERE auth_sub IS NOT NULL;
-UPDATE users SET password_hash = '', is_active = 0 WHERE auth_sub IS NULL;
-CREATE TABLE local_sessions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  token_hash TEXT NOT NULL UNIQUE,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  auth_sub TEXT NOT NULL,
-  oidc_sid TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  last_seen_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL
-);
-CREATE TABLE oidc_login_states (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  state_hash TEXT NOT NULL UNIQUE,
-  nonce TEXT NOT NULL,
-  code_verifier TEXT NOT NULL,
-  return_path TEXT NOT NULL,
-  expires_at TEXT NOT NULL
-);
-CREATE INDEX idx_local_sessions_user ON local_sessions(user_id);
-CREATE INDEX idx_local_sessions_subject ON local_sessions(auth_sub, oidc_sid);
-CREATE INDEX idx_oidc_login_states_expires ON oidc_login_states(expires_at);
-PRAGMA user_version = 3;
-"""
-
-MIGRATE_V3_TO_V4 = """
-UPDATE users SET is_active = 0 WHERE auth_sub IS NULL;
-CREATE TABLE oidc_logout_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  jti_hash TEXT NOT NULL UNIQUE,
-  received_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL
-);
-CREATE INDEX idx_oidc_logout_events_expires ON oidc_logout_events(expires_at);
-PRAGMA user_version = 4;
+PRAGMA user_version = 9;
 """
 
 DEFAULT_SETTINGS = {
@@ -338,44 +264,16 @@ def transaction(*, immediate: bool = False) -> Iterator[sqlite3.Connection | D1G
         connection.close()
 
 
-MIGRATE_REMOVE_COMMENTS = """
-DROP TABLE IF EXISTS _moderation_jobs;
-DROP TABLE IF EXISTS system_notifications;
-DROP TABLE IF EXISTS comment_notifications;
-DROP TABLE IF EXISTS comment_reports;
-DROP TABLE IF EXISTS comment_likes;
-DROP TABLE IF EXISTS comments;
-DELETE FROM settings WHERE key IN ('comments_enabled','comment_per_minute');
-PRAGMA user_version=7;
-"""
-
-
 def initialize_database() -> None:
     # D1 schema/default data is deployed separately. Never execute production DDL.
     if _backend_name() == "d1":
         return
     with transaction() as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in range(9):
-            raise RuntimeError(f"不支持的数据库版本：{version}")
-        if version and version < 7 and connection.execute("SELECT 1 FROM sqlite_master WHERE name='_sync_control'").fetchone():
-            raise RuntimeError("已启用镜像的数据库须离线运行评论移除迁移")
-        if version == 1:
-            connection.executescript(MIGRATE_V1_TO_V2)
-        if version in {1, 2}:
-            connection.executescript(MIGRATE_V2_TO_V3)
-        if version in {1, 2, 3}:
-            connection.executescript(MIGRATE_V3_TO_V4)
         if version == 0:
             connection.executescript(SCHEMA)
-        elif version < 7:
-            connection.executescript(MIGRATE_REMOVE_COMMENTS)
-            if any(row[1] == "turnstile_verified_at" for row in connection.execute("PRAGMA table_info(local_sessions)")):
-                connection.execute("ALTER TABLE local_sessions DROP COLUMN turnstile_verified_at")
-        columns = {row[1] for row in connection.execute('PRAGMA table_info(galleries)')}
-        if 'image_order' not in columns:
-            connection.execute("ALTER TABLE galleries ADD COLUMN image_order TEXT NOT NULL DEFAULT '[]'")
-        connection.execute("PRAGMA user_version = 8")
+        elif version != 9:
+            raise RuntimeError("请为新版笔记中心配置空数据库，保留旧库。")
         if connection.execute("PRAGMA foreign_key_check").fetchone():
             raise RuntimeError("数据库外键检查失败")
         now = utc_now()

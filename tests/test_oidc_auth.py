@@ -221,7 +221,7 @@ class OidcAuthTest(unittest.TestCase):
                 self.client.get(f"/api/auth/callback?code=code&state={request['state']}", follow_redirects=False)
         connection = self.database.connect()
         try:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE auth_sub = 'admin-sub'").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE sub = 'admin-sub'").fetchone()[0], 1)
         finally:
             connection.close()
         self.assertEqual(self.client.get("/api/auth/me").json()["data"]["role"], "admin")

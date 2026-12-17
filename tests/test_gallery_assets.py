@@ -120,7 +120,7 @@ class GalleryAssetTest(unittest.TestCase):
 
 
 class DatabaseMigrationTest(unittest.TestCase):
-    def test_v7_upgrade_preserves_gallery_and_is_repeatable(self):
+    def test_v7_database_is_refused_without_modifying_gallery(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'v7.sqlite3'
             with patch.object(database, 'database_path', return_value=path):
@@ -130,12 +130,11 @@ class DatabaseMigrationTest(unittest.TestCase):
                     db.execute("INSERT INTO galleries(category_id,title,resource_dir,status,views,created_at,updated_at) VALUES(?, '旧笔记', 'old/path', 'published', 42, 'then', 'then')", (category,))
                     db.execute('ALTER TABLE galleries DROP COLUMN image_order')
                     db.execute('PRAGMA user_version=7')
-                database.initialize_database()
-                database.initialize_database()
+                with self.assertRaises(RuntimeError):
+                    database.initialize_database()
                 with database.transaction() as db:
-                    row = db.execute('SELECT title,resource_dir,views,image_order FROM galleries').fetchone()
-                    self.assertEqual(tuple(row), ('旧笔记', 'old/path', 42, '[]'))
-                    self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 8)
+                    self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 7)
+                    self.assertEqual(db.execute("SELECT views FROM galleries").fetchone()[0], 42)
 
 
 
@@ -162,96 +161,7 @@ class DatabaseMigrationTest(unittest.TestCase):
                 finally:
                     migrated.close()
 
-    def test_v3_migration_disables_only_unbound_accounts(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "v3.db"
-            with patch.object(database, "database_path", return_value=path):
-                database.initialize_database()
-                with database.transaction() as connection:
-                    connection.execute(
-                        """INSERT INTO users
-                           (username, display_name, password_hash, auth_sub, role,
-                            is_active, created_at)
-                           VALUES ('bound', 'Bound', '', 'central-sub', 'user', 1, 'now')"""
-                    )
-                    connection.execute(
-                        """INSERT INTO users
-                           (username, display_name, password_hash, auth_sub, role,
-                            is_active, created_at)
-                           VALUES ('unbound', 'Unbound', '', NULL, 'admin', 1, 'now')"""
-                    )
-                    connection.execute("DROP TABLE oidc_logout_events")
-                    connection.execute("PRAGMA user_version = 3")
 
-                with database.transaction() as connection:
-                    connection.executescript(database.MIGRATE_V3_TO_V4)
-                migrated = database.connect()
-                try:
-                    self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 4)
-                    states = dict(
-                        migrated.execute("SELECT username, is_active FROM users").fetchall()
-                    )
-                    self.assertEqual(states, {"bound": 1, "unbound": 0})
-                    self.assertTrue(
-                        migrated.execute(
-                            """SELECT 1 FROM sqlite_master
-                               WHERE type = 'table' AND name = 'oidc_logout_events'"""
-                        ).fetchone()
-                    )
-                finally:
-                    migrated.close()
-
-    def test_v1_migration_preserves_non_content_data(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "legacy.db"
-            connection = sqlite3.connect(path)
-            connection.executescript(
-                """
-                PRAGMA foreign_keys = ON;
-                CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, display_name TEXT,
-                  password_hash TEXT, role TEXT, is_active INTEGER, created_at TEXT);
-                CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT UNIQUE, slug TEXT UNIQUE,
-                  description TEXT, accent TEXT, sort_order INTEGER, is_active INTEGER, created_at TEXT);
-                CREATE TABLE notes (id INTEGER PRIMARY KEY, category_id INTEGER, title TEXT);
-                CREATE TABLE comments (id INTEGER PRIMARY KEY, note_id INTEGER, user_id INTEGER);
-                CREATE TABLE announcements (id INTEGER PRIMARY KEY, title TEXT, content TEXT, status TEXT,
-                  is_pinned INTEGER, created_at TEXT, updated_at TEXT);
-                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
-                CREATE TABLE auth_attempts (id INTEGER PRIMARY KEY, action TEXT, subject TEXT, created_at TEXT);
-                INSERT INTO users VALUES (1, 'admin', '管理员', 'hash', 'admin', 1, 'now');
-                INSERT INTO categories VALUES (1, '旧栏目', 'legacy', '', '#ffffff', 10, 1, 'now');
-                INSERT INTO notes VALUES (1, 1, '旧笔记');
-                INSERT INTO comments VALUES (1, 1, 1);
-                INSERT INTO announcements VALUES (1, '公告', '内容', 'published', 0, 'now', 'now');
-                INSERT INTO settings VALUES ('site_name', '保留站名', 'now');
-                PRAGMA user_version = 1;
-                """
-            )
-            connection.commit()
-            connection.close()
-
-            with patch.object(database, "database_path", return_value=path):
-                database.initialize_database()
-                migrated = database.connect()
-                try:
-                    self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 8)
-                    self.assertEqual(migrated.execute("SELECT username FROM users").fetchone()[0], "admin")
-                    self.assertEqual(migrated.execute("SELECT password_hash FROM users").fetchone()[0], "")
-                    self.assertEqual(migrated.execute("SELECT is_active FROM users").fetchone()[0], 0)
-                    self.assertIn("auth_sub", [row[1] for row in migrated.execute("PRAGMA table_info(users)")])
-                    self.assertTrue(
-                        migrated.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'oidc_logout_events'"
-                        ).fetchone()
-                    )
-                    self.assertEqual(migrated.execute("SELECT name FROM categories").fetchone()[0], "旧栏目")
-                    self.assertEqual(migrated.execute("SELECT COUNT(*) FROM categories").fetchone()[0], 1)
-                    self.assertEqual(migrated.execute("SELECT title FROM announcements").fetchone()[0], "公告")
-                    self.assertEqual(migrated.execute("SELECT value FROM settings WHERE key='site_name'").fetchone()[0], "保留站名")
-                    self.assertIsNone(migrated.execute("SELECT name FROM sqlite_master WHERE name='notes'").fetchone())
-                    self.assertEqual(migrated.execute("SELECT COUNT(*) FROM galleries").fetchone()[0], 0)
-                finally:
-                    migrated.close()
 
 
 if __name__ == "__main__":

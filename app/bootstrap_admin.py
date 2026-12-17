@@ -17,7 +17,7 @@ def grant_admin(sub: str) -> dict:
     if not sub:
         raise AdminBootstrapError("中央 sub 不能为空")
     with transaction() as connection:
-        row = connection.execute("SELECT id, username FROM users WHERE auth_sub = ?", (sub,)).fetchone()
+        row = connection.execute("SELECT id, username FROM users WHERE sub = ?", (sub,)).fetchone()
         if not row:
             raise AdminBootstrapError("该中央账号尚未登录本站，无法授予本站管理员权限")
         connection.execute("UPDATE users SET role = 'admin', is_active = 1 WHERE id = ?", (row["id"],))
